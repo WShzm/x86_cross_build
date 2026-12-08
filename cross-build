@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage() {
+    cat <<'HELP'
+Usage:
+  cross-build CONTAINER [SOURCE_DIR [CMAKE_OPTIONS...]]
+  cross-build --refresh CONTAINER
+
+SOURCE_DIR defaults to the current directory.
+CROSS_BUILD_DIR defaults to the current directory.
+CMAKE_BUILD_PARALLEL_LEVEL sets the job count (default 4).
+HELP
+}
+
+if [[ ${1:-} == --help || ${1:-} == -h ]]; then
+    usage
+    exit 0
+fi
+
+refresh=false
+if [[ ${1:-} == --refresh ]]; then
+    refresh=true
+    shift
+fi
+container=${1:-}
+if [[ ! $container =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]]; then
+    usage >&2
+    exit 2
+fi
+shift
+
+if [[ $refresh == true && $# -ne 0 ]]; then
+    usage >&2
+    exit 2
+fi
+if [[ $refresh == false ]]; then
+    source_dir=$(realpath -e -- "${1:-.}")
+    if [[ ! -f $source_dir/CMakeLists.txt ]]; then
+        printf 'CMakeLists.txt missing in %s\n' "$source_dir" >&2
+        exit 2
+    fi
+    if [[ $# -gt 0 ]]; then
+        shift
+    fi
+fi
+
+base_dir=$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")
+container_dir="$base_dir/$container"
+sysroot="$container_dir/sysroot"
+toolchain="$container_dir/toolchain.cmake"
+
+mkdir -p -- "$container_dir"
+exec 9>"$container_dir/.lock"
+flock 9
+
+if [[ $refresh == true ]]; then
+    image=$(docker container inspect --format '{{.Image}}' "$container")
+    platform=$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")
+    if [[ $platform != linux/arm64 ]]; then
+        printf 'Expected a linux/arm64 image for %s, got %s\n' "$container" "$platform" >&2
+        exit 1
+    fi
+
+    staging=$(mktemp -d -- "$container_dir/.export.XXXXXX")
+    trap 'rm -rf -- "$staging"' EXIT
+    mkdir -- "$staging/sysroot"
+    printf 'Exporting %s to %s\n' "$container" "$sysroot"
+    docker export "$container" |
+        tar -xf - -C "$staging/sysroot" --no-same-owner --no-same-permissions \
+            --exclude=usr/share/doc --exclude=usr/share/man --exclude=usr/share/locale \
+            usr lib opt
+    touch -- "$staging/sysroot/.exported"
+
+    if [[ -e $sysroot ]]; then
+        mv -T -- "$sysroot" "$staging/previous"
+    fi
+    if ! mv -T -- "$staging/sysroot" "$sysroot"; then
+        if [[ -e $staging/previous ]] && ! mv -T -- "$staging/previous" "$sysroot"; then
+            trap - EXIT
+            printf 'Previous sysroot is available in %s/previous\n' "$staging" >&2
+        fi
+        exit 1
+    fi
+    if [[ ! -f $toolchain ]]; then
+        cp -- "$base_dir/toolchain.cmake" "$toolchain"
+    fi
+    exit 0
+fi
+
+if [[ ! -f $sysroot/.exported ]]; then
+    printf 'No sysroot for %s. Run: %q --refresh %q\n' "$container" "$base_dir/cross-build" "$container" >&2
+    exit 1
+fi
+
+build_dir=$(realpath -m -- "${CROSS_BUILD_DIR:-.}")
+
+cache="$build_dir/CMakeCache.txt"
+if [[ -f $cache ]]; then
+    cached_toolchain=$(sed -n 's/^CMAKE_TOOLCHAIN_FILE:[^=]*=//p' "$cache")
+    cached_source_dir=$(sed -n 's/^CMAKE_HOME_DIRECTORY:[^=]*=//p' "$cache")
+    if [[ $cached_toolchain != "$toolchain" || $cached_source_dir != "$source_dir" ]]; then
+        printf 'Existing CMake cache belongs to another toolchain or source directory: %s\n' "$cache" >&2
+        printf 'Select a new directory with CROSS_BUILD_DIR.\n' >&2
+        exit 1
+    fi
+    if [[ $sysroot/.exported -nt $cache ]]; then
+        rm -f -- "$cache"
+    fi
+fi
+
+printf 'Build directory: %s\n' "$build_dir"
+cmake -S "$source_dir" -B "$build_dir" -DCMAKE_TOOLCHAIN_FILE="$toolchain" "$@"
+cmake --build "$build_dir" --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-4}"
