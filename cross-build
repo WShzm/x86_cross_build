@@ -4,9 +4,10 @@ set -euo pipefail
 usage() {
     cat <<'HELP'
 Usage:
-  cross-build CONTAINER [SOURCE_DIR [CMAKE_OPTIONS...]]
+  cross-build [--ros2 DISTRO] CONTAINER [SOURCE_DIR [CMAKE_OPTIONS...]]
   cross-build --refresh CONTAINER
 
+--ros2 DISTRO selects /opt/ros/DISTRO in the container sysroot.
 SOURCE_DIR defaults to the current directory.
 CROSS_BUILD_DIR defaults to the current directory.
 CMAKE_BUILD_PARALLEL_LEVEL sets the job count (default 4).
@@ -19,10 +20,35 @@ if [[ ${1:-} == --help || ${1:-} == -h ]]; then
 fi
 
 refresh=false
-if [[ ${1:-} == --refresh ]]; then
-    refresh=true
-    shift
-fi
+ros_distro=
+while [[ ${1:-} == --* ]]; do
+    case $1 in
+        --refresh)
+            if [[ $refresh == true || -n $ros_distro ]]; then
+                usage >&2
+                exit 2
+            fi
+            refresh=true
+            shift
+            ;;
+        --ros2)
+            if [[ -n $ros_distro || $refresh == true ]]; then
+                usage >&2
+                exit 2
+            fi
+            ros_distro=${2:-}
+            if [[ ! $ros_distro =~ ^[a-z][a-z0-9_]*$ ]]; then
+                usage >&2
+                exit 2
+            fi
+            shift 2
+            ;;
+        *)
+            usage >&2
+            exit 2
+            ;;
+    esac
+done
 container=${1:-}
 if [[ ! $container =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]]; then
     usage >&2
@@ -95,6 +121,14 @@ fi
 
 build_dir=$(realpath -m -- "${CROSS_BUILD_DIR:-.}")
 
+if [[ -n $ros_distro ]]; then
+    ros_source="$sysroot/opt/ros/$ros_distro"
+    if [[ ! -d $ros_source/share/ament_index ]]; then
+        printf 'ROS 2 %s is missing from %s\n' "$ros_distro" "$sysroot" >&2
+        exit 1
+    fi
+fi
+
 cache="$build_dir/CMakeCache.txt"
 if [[ -f $cache ]]; then
     cached_toolchain=$(sed -n 's/^CMAKE_TOOLCHAIN_FILE:[^=]*=//p' "$cache")
@@ -104,11 +138,63 @@ if [[ -f $cache ]]; then
         printf 'Select a new directory with CROSS_BUILD_DIR.\n' >&2
         exit 1
     fi
-    if [[ $sysroot/.exported -nt $cache ]]; then
+    cached_ros_distro=$(sed -n 's/^CROSS_BUILD_ROS_DISTRO:[^=]*=//p' "$cache")
+    if [[ $sysroot/.exported -nt $cache || \
+          $cached_ros_distro != "$ros_distro" ]]; then
         rm -f -- "$cache"
     fi
 fi
 
+cmake_args=()
+if [[ -n $ros_distro ]]; then
+    ros_root="$build_dir/.cross-build-ros2"
+    ros_prefix="$ros_root/opt/ros/$ros_distro"
+    mkdir -p -- "$build_dir"
+    python3 - "$sysroot" "$ros_source" "$ros_root" <<'PYROS'
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+sysroot, source, root = map(Path, sys.argv[1:])
+stamp = root / ".source"
+signature = f"{source}\n{(sysroot / '.exported').stat().st_mtime_ns}\n"
+if not stamp.is_file() or stamp.read_text() != signature:
+    with tempfile.TemporaryDirectory(dir=root.parent) as temporary:
+        staged_root = Path(temporary) / "root"
+        prefix = staged_root / "opt" / "ros" / source.name
+        prefix.parent.mkdir(parents=True)
+        subprocess.run(["cp", "-as", str(source), str(prefix)], check=True)
+
+        # ROSIDL exports can contain absolute target libpython paths.
+        library = re.compile(r"/usr/lib/aarch64-linux-gnu/libpython[0-9.]+\.so(?:\.[0-9.]+)?")
+        for path in (prefix / "share").glob("*/cmake/*Export.cmake"):
+            content = path.read_text()
+            relocated = library.sub(lambda match: f"{sysroot}{match[0]}", content)
+            if relocated != content:
+                path.unlink()
+                path.write_text(relocated)
+
+        (staged_root / ".source").write_text(signature)
+        if root.exists():
+            shutil.rmtree(root)
+        staged_root.rename(root)
+PYROS
+
+    export ROS_VERSION=2 ROS_DISTRO="$ros_distro"
+    export AMENT_PREFIX_PATH="$ros_prefix"
+    for python_packages in "$ros_prefix"/lib/python*/site-packages "$ros_prefix"/lib/python*/dist-packages; do
+        if [[ -d $python_packages ]]; then
+            export PYTHONPATH="$python_packages${PYTHONPATH:+:$PYTHONPATH}"
+        fi
+    done
+    cmake_args+=(
+        "-DCROSS_BUILD_ROS_DISTRO:INTERNAL=$ros_distro"
+        "-DCROSS_BUILD_ROS_ROOT:INTERNAL=$ros_root"
+    )
+fi
 printf 'Build directory: %s\n' "$build_dir"
-cmake -S "$source_dir" -B "$build_dir" -DCMAKE_TOOLCHAIN_FILE="$toolchain" "$@"
+cmake -S "$source_dir" -B "$build_dir" -DCMAKE_TOOLCHAIN_FILE="$toolchain" "${cmake_args[@]}" "$@"
 cmake --build "$build_dir" --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-4}"

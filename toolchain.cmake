@@ -17,3 +17,11 @@ set(CMAKE_SHARED_LINKER_FLAGS_INIT "${CMAKE_EXE_LINKER_FLAGS_INIT}")
 # Find target HDF5 from its package configuration or libraries.
 set(HDF5_C_COMPILER_EXECUTABLE FALSE CACHE FILEPATH "Disable host HDF5 wrapper")
 set(HDF5_CXX_COMPILER_EXECUTABLE FALSE CACHE FILEPATH "Disable host HDF5 wrapper")
+
+# cross-build passes the ROS distribution and relocated package root at runtime.
+if(CROSS_BUILD_ROS_DISTRO AND CROSS_BUILD_ROS_ROOT)
+    list(INSERT CMAKE_FIND_ROOT_PATH 0 "${CROSS_BUILD_ROS_ROOT}")
+    list(INSERT CMAKE_PREFIX_PATH 0 "${CROSS_BUILD_ROS_ROOT}/opt/ros/${CROSS_BUILD_ROS_DISTRO}")
+    list(REMOVE_DUPLICATES CMAKE_FIND_ROOT_PATH)
+    list(REMOVE_DUPLICATES CMAKE_PREFIX_PATH)
+endif()
